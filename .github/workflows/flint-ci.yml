@@ -1,0 +1,98 @@
+name: flint CI / Release
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*.*.*']
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  # ── Tests ────────────────────────────────────────────────────────────────────
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test
+
+  # ── Cross-compile matrix ─────────────────────────────────────────────────────
+  build:
+    name: Build · ${{ matrix.target }}
+    needs: test
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-14
+          - target: x86_64-apple-darwin
+            os: macos-14
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-latest
+            use-zigbuild: true
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Install zig + cargo-zigbuild
+        if: matrix.use-zigbuild
+        run: |
+          pip3 install ziglang --break-system-packages
+          cargo install cargo-zigbuild --locked
+
+      - name: Build (zigbuild — locked glibc 2.17)
+        if: matrix.use-zigbuild
+        run: cargo zigbuild --target aarch64-unknown-linux-gnu.2.17 --release
+
+      - name: Build
+        if: '!matrix.use-zigbuild'
+        run: cargo build --target ${{ matrix.target }} --release
+
+      - name: Package
+        id: package
+        shell: bash
+        run: |
+          ARCHIVE=flint-${{ matrix.target }}.tar.gz
+          tar -czf "$ARCHIVE" -C target/${{ matrix.target }}/release flint
+          echo "archive=$ARCHIVE" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: flint-${{ matrix.target }}
+          path: ${{ steps.package.outputs.archive }}
+
+  # ── GitHub Release (tags only) ───────────────────────────────────────────────
+  release:
+    name: Release ${{ github.ref_name }}
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/*.tar.gz
+          generate_release_notes: true
